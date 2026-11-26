@@ -5,6 +5,9 @@ export const metadata: Metadata = {
   title: "GrantGuard — Verifiable Open-Source Grant Gatekeeper on GenLayer",
   description:
     "DAO grant milestone verification combining live GitHub REST API hard gates with GenLayer multi-validator rubric consensus.",
+  icons: {
+    icon: "/logo.png",
+  },
 };
 
 export default function RootLayout({
