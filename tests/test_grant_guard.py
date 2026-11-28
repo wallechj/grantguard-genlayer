@@ -163,6 +163,8 @@ def test_full_approved_milestone_and_sponsor_release():
     )
     assert gid == "GRT-0001"
 
+    # Switch to recorded grantee wallet to submit milestone
+    gl_ns.message.sender_address = "0xBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
     sid = c.submit_milestone(
         gid,
         "v1.0.0",
@@ -178,7 +180,6 @@ def test_full_approved_milestone_and_sponsor_release():
     assert receipt["released"] is False
 
     # Non-sponsor cannot release tranche
-    gl_ns.message.sender_address = "0xBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
     with raises(ValueError):
         c.release_tranche(sid)
 
@@ -315,6 +316,195 @@ def test_malformed_llm_output_fails_closed():
     receipt = json.loads(c.verify_milestone(sid))
     assert receipt["verdict"] == "NEEDS_REVISION"
     assert "invalid_validator_json" in receipt["missing_criteria"]
+
+
+def test_unauthorized_caller_cannot_submit_milestone():
+    mod, state, gl_ns = load_grant_guard_module(200, SAMPLE_REPO_OK, 200, SAMPLE_RELEASE_OK, "{}")
+    c = instantiate_contract(mod)
+    grantee = "0xBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+    outsider = "0xCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+
+    gid = c.create_grant(
+        "Grantee Access Control Grant",
+        "genlayerlabs/genlayer-js",
+        grantee,
+        "MIT",
+        "v1.0.0",
+        10000,
+        "Only the recorded grantee wallet may submit milestone deliverables.",
+    )
+
+    # Sponsor (different from recorded grantee) cannot submit
+    with raises(ValueError):
+        c.submit_milestone(gid, "v1.0.0", "Sponsor attempting unauthorized milestone submission.", "")
+
+    # Unrelated third-party wallet cannot submit
+    gl_ns.message.sender_address = outsider
+    with raises(ValueError):
+        c.submit_milestone(gid, "v1.0.0", "Outsider attempting unauthorized milestone submission.", "")
+
+    # Recorded grantee (case-insensitive hex match) succeeds
+    gl_ns.message.sender_address = grantee.lower()
+    sid = c.submit_milestone(gid, "v1.0.0", "Recorded grantee submitting verified milestone deliverables.", "")
+    assert sid == "SUB-0001"
+    assert c.get_submission(sid)["submitted_by"].lower() == grantee.lower()
+
+
+def test_outstanding_submissions_cannot_reopen_or_release_released_grant():
+    llm_ok = json.dumps(
+        {
+            "verdict": "APPROVED",
+            "score": 90,
+            "met_criteria": ["MIT license", "v1.0.0 shipped"],
+            "missing_criteria": [],
+            "rationale": "All acceptance criteria satisfied.",
+        }
+    )
+    mod, state, gl_ns = load_grant_guard_module(200, SAMPLE_REPO_OK, 200, SAMPLE_RELEASE_OK, llm_ok)
+    c = instantiate_contract(mod)
+    sponsor = state["sender"]
+    grantee = "0xBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+
+    gid = c.create_grant(
+        "Single Release Invariant Grant",
+        "genlayerlabs/genlayer-js",
+        grantee,
+        "MIT",
+        "v1.0.0",
+        12000,
+        "Grant tranche must remain permanently released across all outstanding submissions.",
+    )
+
+    # Grantee creates three outstanding submissions before any tranche is released
+    gl_ns.message.sender_address = grantee
+    sub1 = c.submit_milestone(gid, "v1.0.0", "Submission 1 delivering v1.0.0 SDK release.", "")
+    sub2 = c.submit_milestone(gid, "v1.0.0", "Submission 2 delivering v1.0.0 SDK release.", "")
+    sub3 = c.submit_milestone(gid, "v1.0.0", "Submission 3 remaining unverified before release.", "")
+
+    # Both sub1 and sub2 get verified APPROVED prior to release; sub3 stays SUBMITTED
+    assert json.loads(c.verify_milestone(sub1))["verdict"] == "APPROVED"
+    assert json.loads(c.verify_milestone(sub2))["verdict"] == "APPROVED"
+
+    # Sponsor releases sub1
+    gl_ns.message.sender_address = sponsor
+    c.release_tranche(sub1)
+    assert c.get_grant(gid)["status"] == "RELEASED"
+    assert c.get_grant(gid)["released_submission_id"] == sub1
+    assert c.get_submission(sub2)["status"] == "SUPERSEDED"
+    assert c.get_submission(sub3)["status"] == "SUPERSEDED"
+
+    # Outstanding approved sub2 cannot release the already released grant again
+    with raises(ValueError):
+        c.release_tranche(sub2)
+
+    # Outstanding unverified sub3 cannot verify or reopen the already released grant
+    with raises(ValueError):
+        c.verify_milestone(sub3)
+
+    # Grantee cannot submit a new milestone after release either
+    gl_ns.message.sender_address = grantee
+    with raises(ValueError):
+        c.submit_milestone(gid, "v1.0.0", "Attempting post-release milestone submission.", "")
+
+    # Grant state remains permanently RELEASED on sub1
+    final_grant = c.get_grant(gid)
+    assert final_grant["status"] == "RELEASED"
+    assert final_grant["released_submission_id"] == sub1
+
+
+def test_release_below_configured_minimum_cannot_pass():
+    llm_ok = json.dumps(
+        {
+            "verdict": "APPROVED",
+            "score": 96,
+            "met_criteria": ["Everything looks great"],
+            "missing_criteria": [],
+            "rationale": "LLM would approve if not blocked by minimum release hard gate.",
+        }
+    )
+
+    # Case A: Explicit older release tag (v1.9.5 < v2.0.0)
+    older_rel = json.dumps(
+        {
+            "tag_name": "v1.9.5",
+            "draft": False,
+            "prerelease": False,
+            "published_at": "2026-11-10T10:00:00Z",
+            "body": "Old release before v2.0.0.",
+        }
+    )
+    mod, state, gl_ns = load_grant_guard_module(200, SAMPLE_REPO_OK, 200, older_rel, llm_ok)
+    c = instantiate_contract(mod)
+    gid = c.create_grant(
+        "Min Release v2.0.0 Grant",
+        "genlayerlabs/genlayer-js",
+        "",
+        "MIT",
+        "v2.0.0",
+        15000,
+        "Must ship at least v2.0.0 stable release under MIT license.",
+    )
+    sub_old = c.submit_milestone(gid, "v1.9.5", "Submitting older v1.9.5 release below minimum.", "")
+    r_old = json.loads(c.verify_milestone(sub_old))
+    assert r_old["hard_gates_passed"] is False
+    assert r_old["verdict"] == "NEEDS_REVISION"
+    assert r_old["score"] == 0
+    assert any("release_below_minimum:required_v2.0.0_observed_v1.9.5" in g for g in r_old["failed_gates"])
+    with raises(ValueError):
+        c.release_tranche(sub_old)
+
+    # Case B: Prerelease tag below stable minimum (v2.0.0-rc.1 < v2.0.0)
+    state["release_body"] = json.dumps(
+        {
+            "tag_name": "v2.0.0-rc.1",
+            "draft": False,
+            "prerelease": True,
+            "published_at": "2026-11-15T10:00:00Z",
+            "body": "Release candidate 1.",
+        }
+    )
+    sub_rc = c.submit_milestone(gid, "v2.0.0-rc.1", "Submitting v2.0.0-rc.1 prerelease below v2.0.0.", "")
+    r_rc = json.loads(c.verify_milestone(sub_rc))
+    assert r_rc["hard_gates_passed"] is False
+    assert r_rc["verdict"] == "NEEDS_REVISION"
+    assert any("release_below_minimum:required_v2.0.0_observed_v2.0.0-rc.1" in g for g in r_rc["failed_gates"])
+
+    # Case C: Blank tag resolves /releases/latest -> v1.9.5 still blocked
+    state["release_body"] = older_rel
+    sub_latest = c.submit_milestone(gid, "", "Submitting with blank tag when latest is v1.9.5.", "")
+    r_latest = json.loads(c.verify_milestone(sub_latest))
+    assert r_latest["hard_gates_passed"] is False
+    assert r_latest["verdict"] == "NEEDS_REVISION"
+    assert any("release_below_minimum:required_v2.0.0_observed_v1.9.5" in g for g in r_latest["failed_gates"])
+
+    # Case D: Release >= configured minimum (v2.1.0 >= v2.0.0) passes hard gates
+    state["release_body"] = json.dumps(
+        {
+            "tag_name": "v2.1.0",
+            "draft": False,
+            "prerelease": False,
+            "published_at": "2026-11-25T10:00:00Z",
+            "body": "Stable v2.1.0 release with all deliverables.",
+        }
+    )
+    sub_ok = c.submit_milestone(gid, "v2.1.0", "Submitting v2.1.0 release meeting minimum v2.0.0.", "")
+    r_ok = json.loads(c.verify_milestone(sub_ok))
+    assert r_ok["hard_gates_passed"] is True
+    assert r_ok["verdict"] == "APPROVED"
+    assert r_ok["score"] == 96
+
+
+def test_semver_comparison_helpers():
+    mod, _, _ = load_grant_guard_module()
+    assert mod.release_meets_minimum("v2.0.0", "v2.0.0") is True
+    assert mod.release_meets_minimum("2.1.0", "v2.0.0") is True
+    assert mod.release_meets_minimum("v1.10.0", "v1.2.0") is True
+    assert mod.release_meets_minimum("v1.9.9", "v2.0.0") is False
+    assert mod.release_meets_minimum("v2.0.0-rc.1", "v2.0.0") is False
+    assert mod.release_meets_minimum("v2.0.0-alpha.2", "v2.0.0-alpha.10") is False
+    assert mod.release_meets_minimum("v2.0.0-beta.1", "v2.0.0-alpha.9") is True
+    assert mod.release_meets_minimum("release-2026-10", "release-2026-11") is False
+    assert mod.release_meets_minimum("release-2026-11", "release-2026-11") is True
 
 
 if __name__ == "__main__":

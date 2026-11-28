@@ -75,9 +75,9 @@ Click "View Receipt" to audit the immutable Verification Receipt (verdict, rubri
 ## 06 审核验证
 - **预期验证结果（<= 500 字符）**：
 ```text
-1) Opening the site auto-loads live StudioNet state (GRT-0001 and SUB-0001) from 0x4d1ceb51b8dd898B3501E71EBc631bfc9Ec44302 showing real fail-closed consensus verdict NEEDS_REVISION (60/100) on genlayerlabs/genlayer-js v2.1.0 (viewable via "View Receipt" without a wallet). 2) Live GitHub Provenance Inspector hashes live repo/release JSON matching contracts/grant_guard.py. 3) Wallet users can create grants, submit milestones, and run verify_milestone(). 4) Offline tests pass 9/9.
+1) Opening the site auto-loads live StudioNet state from 0xEC1484c4707323ED6428962233088057Db54908f showing GRT-0001 (RELEASED, min >= v2.0.0), SUB-0001 (NEEDS_REVISION: release_below_minimum on v0.18.0), SUB-0002 (RELEASED, APPROVED 100/100 on v2.1.0), and SUB-0003 (SUPERSEDED). 2) Live GitHub Inspector computes matching SHA-256 digests without a wallet. 3) Wallet users can create grants and test grantee-only submission. 4) Source tests pass 13/13.
 ```
-- **合约链接 1（可选）**：`https://genlayer-explorer.vercel.app/address/0x4d1ceb51b8dd898B3501E71EBc631bfc9Ec44302`
+- **合约链接 1（可选）**：`https://explorer-studio.genlayer.com/address/0xEC1484c4707323ED6428962233088057Db54908f`
 
 ---
 

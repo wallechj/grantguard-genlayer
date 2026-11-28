@@ -31,6 +31,46 @@ def normalize_license(value: str) -> str:
     return (value or "ANY").strip().upper()
 
 
+def parse_semver_tag(tag: str) -> typing.Optional[tuple]:
+    """Parse SemVer tag (e.g. 'v1.2.3', '1.2', 'v2.0.0-rc.1+meta') into a comparable tuple."""
+    cleaned = (tag or "").strip()
+    m = re.match(
+        r"^[vV]?(\d+)\.(\d+)(?:\.(\d+))?(?:-([0-9A-Za-z.\-]+))?(?:\+[0-9A-Za-z.\-]+)?$",
+        cleaned,
+    )
+    if not m:
+        return None
+    major = int(m.group(1))
+    minor = int(m.group(2))
+    patch = int(m.group(3) or 0)
+    prerelease_raw = m.group(4) or ""
+    if not prerelease_raw:
+        # Per SemVer 2.0.0, a normal release has higher precedence than a pre-release.
+        return (major, minor, patch, 1, ())
+    pre_parts = []
+    for ident in prerelease_raw.split("."):
+        if ident.isdigit():
+            pre_parts.append((0, int(ident), ""))
+        else:
+            pre_parts.append((1, 0, ident))
+    return (major, minor, patch, 0, tuple(pre_parts))
+
+
+def release_meets_minimum(observed_tag: str, min_release_tag: str) -> bool:
+    """Return True iff observed_tag satisfies min_release_tag (SemVer >= or exact fallback)."""
+    req = (min_release_tag or "").strip()
+    if not req:
+        return True
+    obs = (observed_tag or "").strip()
+    if not obs:
+        return False
+    req_ver = parse_semver_tag(req)
+    obs_ver = parse_semver_tag(obs)
+    if req_ver is not None and obs_ver is not None:
+        return obs_ver >= req_ver
+    return obs == req
+
+
 def parse_github_provenance(
     repo_slug: str,
     repo_body: str,
@@ -153,10 +193,16 @@ def evaluate_hard_gates(grant: dict, submission: dict, provenance: dict) -> dict
             failed_gates.append("release_not_found")
         elif provenance.get("release_draft"):
             failed_gates.append("release_is_draft")
-        elif submitted_tag and provenance.get("release_tag") != submitted_tag:
-            failed_gates.append(
-                f"release_tag_mismatch:submitted_{submitted_tag}_observed_{provenance.get('release_tag')}"
-            )
+        else:
+            observed_tag = str(provenance.get("release_tag", "")).strip()
+            if submitted_tag and observed_tag != submitted_tag:
+                failed_gates.append(
+                    f"release_tag_mismatch:submitted_{submitted_tag}_observed_{observed_tag}"
+                )
+            if req_tag and not release_meets_minimum(observed_tag, req_tag):
+                failed_gates.append(
+                    f"release_below_minimum:required_{req_tag}_observed_{observed_tag}"
+                )
 
     if not failed_gates:
         return {"passed": True, "forced_verdict": "", "failed_gates": []}
@@ -290,6 +336,8 @@ class GrantGuard(gl.Contract):
         grant_id = f"GRT-{int(self.grant_counter):04d}"
         sponsor = str(gl.message.sender_address)
         grantee = grantee_address.strip() or sponsor
+        if not re.match(r"^0x[0-9a-fA-F]{40}$", grantee):
+            raise ValueError("grantee_address must be a valid 0x EVM address or empty")
 
         record = {
             "grant_id": grant_id,
@@ -321,8 +369,11 @@ class GrantGuard(gl.Contract):
         if not raw_grant:
             raise ValueError(f"Grant not found: {grant_id}")
         grant = json.loads(raw_grant)
-        if grant["status"] == "RELEASED":
+        if grant["status"] == "RELEASED" or grant.get("released_submission_id"):
             raise ValueError("Grant tranche has already been released")
+        caller = str(gl.message.sender_address)
+        if caller.lower() != str(grant["grantee"]).lower():
+            raise ValueError("Only the recorded grantee wallet can submit milestones for this grant")
 
         clean_tag = release_tag.strip()[:60]
         clean_summary = deliverable_summary.strip()
@@ -365,12 +416,13 @@ class GrantGuard(gl.Contract):
         if not raw_sub:
             raise ValueError(f"Submission not found: {submission_id}")
         submission = json.loads(raw_sub)
-        if submission["status"] != "SUBMITTED":
-            raise ValueError(f"Submission {submission_id} already verified ({submission['status']})")
-
         grant = json.loads(self.grants[submission["grant_id"]])
+        if grant["status"] == "RELEASED" or grant.get("released_submission_id"):
+            raise ValueError("Grant tranche has already been released")
+        if submission["status"] != "SUBMITTED":
+            raise ValueError(f"Submission {submission_id} cannot be verified ({submission['status']})")
         repo_slug = grant["repo_slug"]
-        target_tag = submission["release_tag"] or grant["min_release_tag"]
+        target_tag = submission["release_tag"]
 
         repo_api_url = f"https://api.github.com/repos/{repo_slug}"
         release_api_url = (
@@ -545,18 +597,30 @@ class GrantGuard(gl.Contract):
         if not raw_sub:
             raise ValueError(f"Submission not found: {submission_id}")
         submission = json.loads(raw_sub)
+        grant = json.loads(self.grants[submission["grant_id"]])
+        if grant["status"] == "RELEASED" or grant.get("released_submission_id"):
+            raise ValueError("Grant tranche already released")
         if submission["status"] != "APPROVED":
             raise ValueError("Only APPROVED submissions can authorize tranche release")
 
-        grant = json.loads(self.grants[submission["grant_id"]])
         caller = str(gl.message.sender_address)
-        if caller != grant["sponsor"]:
+        if caller.lower() != str(grant["sponsor"]).lower():
             raise ValueError("Only the grant sponsor wallet can authorize tranche release")
-        if grant["status"] == "RELEASED":
-            raise ValueError("Grant tranche already released")
 
         submission["status"] = "RELEASED"
         self.submissions[submission_id] = canonical_json(submission)
+
+        # Supersede any other outstanding submissions for this grant so released state is preserved
+        for other_id in self.submission_ids:
+            if other_id == submission_id:
+                continue
+            other_raw = self.submissions.get(other_id, "")
+            if not other_raw:
+                continue
+            other = json.loads(other_raw)
+            if other["grant_id"] == submission["grant_id"] and other["status"] in ("SUBMITTED", "APPROVED"):
+                other["status"] = "SUPERSEDED"
+                self.submissions[other_id] = canonical_json(other)
 
         grant["status"] = "RELEASED"
         grant["released_submission_id"] = submission_id

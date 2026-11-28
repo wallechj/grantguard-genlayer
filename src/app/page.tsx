@@ -37,7 +37,7 @@ type ActiveTab = "workspace" | "inspector" | "receipts";
 
 const DEFAULT_CONTRACT =
   process.env.NEXT_PUBLIC_GRANTGUARD_CONTRACT_ADDRESS ||
-  "0x4d1ceb51b8dd898B3501E71EBc631bfc9Ec44302";
+  "0xEC1484c4707323ED6428962233088057Db54908f";
 const DEFAULT_NETWORK =
   (process.env.NEXT_PUBLIC_GENLAYER_NETWORK as NetworkKey) || "studionet";
 
@@ -218,6 +218,8 @@ export default function GrantGuardPage() {
         return "bg-amber-500/15 text-amber-300 border-amber-500/40";
       case "REJECTED":
         return "bg-rose-500/15 text-rose-300 border-rose-500/40";
+      case "SUPERSEDED":
+        return "bg-slate-500/15 text-slate-300 border-slate-500/40";
       default:
         return "bg-indigo-500/15 text-indigo-300 border-indigo-500/40";
     }
@@ -645,11 +647,22 @@ export default function GrantGuardPage() {
                           className="rounded-xl bg-slate-950/80 border border-slate-800 p-3 text-xs flex items-center justify-between gap-2"
                         >
                           <div className="min-w-0">
-                            <div className="font-semibold text-white">
-                              {g.grant_id} · {g.title}
+                            <div className="font-semibold text-white flex items-center gap-2">
+                              <span>
+                                {g.grant_id} · {g.title}
+                              </span>
+                              <span
+                                className={`px-1.5 py-0.5 rounded-full border text-[10px] font-semibold ${badgeStyle(
+                                  g.status
+                                )}`}
+                              >
+                                {g.status}
+                              </span>
                             </div>
                             <div className="font-mono text-[11px] text-slate-400 truncate">
-                              {g.repo_slug} · {g.required_license} · ${g.tranche_amount_usd.toLocaleString()}
+                              {g.repo_slug} · {g.required_license}
+                              {g.min_release_tag ? ` · >= ${g.min_release_tag}` : ""} · $
+                              {g.tranche_amount_usd.toLocaleString()}
                             </div>
                           </div>
                           <button
